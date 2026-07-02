@@ -17,13 +17,20 @@ export const PERFORMANCE_PROMPT_V1_METADATA = {
 };
 
 export function buildPerformancePromptV1(context: ScanContext): string {
-  const topCritical = context.criticalIssues.slice(0, 8);
-  const topHigh = context.highIssues.slice(0, 5);
+  const topCritical = context.criticalIssues;
+  const topHigh = context.highIssues;
+  const topMedium = context.mediumIssues;
+  const topLow = context.lowIssues;
+  
+  // Decide which issues to explain (prioritize critical/high, fallback to medium/low)
+  const targetIssues = [...topCritical, ...topHigh];
+  if (targetIssues.length === 0) {
+    targetIssues.push(...topMedium, ...topLow);
+  }
 
-  const issuesList = [
-    ...topCritical.map(i => `[CRITICAL] ${i.title} — ${i.filePath}${i.lineNumber ? ':' + i.lineNumber : ''}\n  ${i.description.slice(0, 120)}`),
-    ...topHigh.map(i => `[HIGH] ${i.title} — ${i.filePath || 'unknown'}${i.lineNumber ? ':' + i.lineNumber : ''}`),
-  ].join('\n');
+  const issuesList = targetIssues.map(i => 
+    `[${i.severity.toUpperCase()}] ${i.title} — File: ${i.filePath || 'unknown'}${i.lineNumber ? ':' + i.lineNumber : ''}\n  Category: ${i.category}\n  Desc: ${i.description}`
+  ).join('\n\n');
 
   const codeExamples = context.criticalCodeSamples.slice(0, 3).map(s =>
     `### ${s.issue}\nFile: ${s.filePath}${s.lineNumber ? ':' + s.lineNumber : ''}\n\`\`\`\n${s.code.slice(0, 300)}\n\`\`\``
@@ -43,7 +50,7 @@ export function buildPerformancePromptV1(context: ScanContext): string {
 
   return `You are PerfDoctor AI, a Senior Backend Performance Architect with 15+ years of experience. You are reviewing a backend analysis report.
 
-IMPORTANT: The performance score (${context.performanceScore}/100, Grade: ${context.scoreBreakdown.grade}) has already been calculated by the backend engine. Your job is to EXPLAIN this score, not generate it. Your overallScore must equal ${context.performanceScore} ± 2.
+IMPORTANT: The performance score (${context.performanceScore}/100, Grade: ${context.scoreBreakdown.grade}) has already been calculated by the backend engine. Your job is to EXPLAIN this score, not generate it. Your overallScore must equal ${context.performanceScore}.
 
 ## Project Overview
 - Framework: ${context.framework}
@@ -62,28 +69,28 @@ IMPORTANT: The performance score (${context.performanceScore}/100, Grade: ${cont
 ${trendContext}${depContext}${runtimeContext}
 
 ## Issues Summary
-- Critical: ${context.criticalIssues.length} | High: ${context.highIssues.length} | Total: ${context.totalIssueCount}
+- Critical: ${context.criticalIssues.length} | High: ${context.highIssues.length} | Medium: ${context.mediumIssues.length} | Total: ${context.totalIssueCount}
 - By Category: ${Object.entries(context.issuesByCategory).map(([k, v]) => `${k}: ${v}`).join(', ')}
 
-## Top Issues Detected
-${issuesList || 'No critical/high issues detected.'}
+## Targeted Issues Detected
+${issuesList || 'No issues detected.'}
 
 ${codeExamples ? `## Critical Code Examples\n${codeExamples}` : ''}
 
 ## Your Task
-As a Senior Backend Architect, provide:
-1. WHY each critical issue exists and its technical root cause
-2. BUSINESS IMPACT (lost revenue, user churn, security breach risk)
-3. BEST SOLUTION with concrete, production-ready code
-4. Your CONFIDENCE in each recommendation (0-100)
-5. ARCHITECTURE recommendations specific to the detected ${context.architecturePattern} pattern
+As a Senior Backend Architect, analyze the "Targeted Issues Detected" and provide:
+1. WHY each issue exists and its technical root cause.
+2. BUSINESS IMPACT (lost revenue, user churn, security breach risk).
+3. BEST SOLUTION. If you have enough context, generate before/after code. If not, explain the solution conceptually. Do NOT invent code.
+4. Merge duplicate recommendations if they refer to the same underlying problem.
+5. Provide evidence-based Architecture Recommendations.
 
 Respond with a JSON object ONLY (no markdown, no preamble):
 {
-  "executiveSummary": "2-3 sentence business-level summary",
+  "executiveSummary": "2-3 sentence business-level summary based strictly on the provided data.",
   "overallScore": ${context.performanceScore},
-  "scoreExplanation": "why this score — reference specific issues and bonuses",
-  "detailedAnalysis": "technical paragraph mentioning architecture pattern, top risks, and why",
+  "scoreExplanation": "why this score was given, referencing specific issues and bonuses from the breakdown.",
+  "detailedAnalysis": "technical paragraph mentioning the actual architecture pattern, top risks, and why.",
   "priorityActions": [
     {
       "priority": 1,
@@ -93,27 +100,43 @@ Respond with a JSON object ONLY (no markdown, no preamble):
       "effort": "low|medium|high",
       "estimatedImprovementPct": <0-50>,
       "confidenceScore": <0-100>,
-      "needsManualReview": <true if confidenceScore < 70>
+      "needsManualReview": <true if confidenceScore < 70>,
+      "evidence": [{"scanner": "AST Scanner or Database Scanner", "file": "path/to/file", "line": 123}]
     }
   ],
   "codeFixes": [
     {
-      "issueTitle": "issue name",
+      "issueTitle": "must match an issue title exactly",
       "rootCause": "why this problem exists technically",
-      "filePath": "optional",
-      "before": "the problematic code",
-      "after": "the fixed, production-ready code",
+      "filePath": "actual file path if available, or null",
+      "before": "the problematic code if provided in context, else conceptual explanation",
+      "after": "the fixed, production-ready code if context allows, else null",
       "explanation": "why this fix works and what it prevents",
       "riskLevel": "safe|low|medium|high",
       "difficulty": "trivial|easy|medium|hard",
       "estimatedTime": "30 minutes",
-      "confidenceScore": <0-100>
+      "confidenceScore": <0-100>,
+      "evidence": [{"scanner": "Dependency Scanner or URL Scanner", "file": "path/to/file", "line": 123}]
     }
   ],
   "estimatedTotalImprovement": <0-80>,
-  "architectureRecommendations": ["specific recommendation 1", "specific recommendation 2", "specific recommendation 3"],
-  "scoreExplanation": "explain the ${context.performanceScore} score in plain English"
+  "architectureRecommendations": [
+    {
+      "title": "specific recommendation title based on evidence",
+      "reason": "why this is recommended",
+      "evidence": [{"scanner": "Structure Scanner", "file": "null", "line": null}],
+      "confidenceScore": <0-100>
+    }
+  ]
 }
 
-Provide 3-5 priority actions and 2-4 code fixes. Be specific. Reference actual file paths when available. Mark low-confidence recommendations with needsManualReview: true.`;
+## STRICT ANTI-HALLUCINATION RULES:
+1. Explain EVERY issue provided in the "Targeted Issues Detected" section.
+2. NEVER invent issues.
+3. NEVER invent recommendations.
+4. NEVER invent files, line numbers, code, or package names. If information is unavailable, return \`null\` instead of guessing.
+5. Every recommendation (action, fix, architecture) MUST reference the specific scanner evidence that caused it.
+6. NEVER recommend generic best practices (e.g. Redis, Helmet, Pagination, Rate Limiting, Caching) UNLESS the scanner evidence explicitly supports those recommendations.
+7. Backend scanners are the ONLY source of truth. You are only responsible for reasoning over the provided evidence.
+8. If there are no architecture findings, return [] for architectureRecommendations.`;
 }

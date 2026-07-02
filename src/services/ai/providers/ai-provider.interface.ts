@@ -39,6 +39,8 @@ export interface ScanContext {
   // Static analysis summary
   criticalIssues: DetectedIssue[];   // Full objects for top critical
   highIssues: DetectedIssue[];       // Top 5 high issues
+  mediumIssues: DetectedIssue[];     // Top 5 medium issues
+  lowIssues: DetectedIssue[];        // Top 5 low issues
   totalIssueCount: number;
   issuesByCategory: Record<string, number>;
 
@@ -80,8 +82,21 @@ export interface AIReportResponse {
   priorityActions: AIAction[];
   codeFixes: AICodeFix[];
   estimatedTotalImprovement: number;
-  architectureRecommendations: string[];
+  architectureRecommendations: ArchitectureRecommendation[];
   scoreExplanation: string;       // Gemini explains the deterministic score
+}
+
+export interface AIReference {
+  scanner: string;
+  file?: string;
+  line?: number;
+}
+
+export interface ArchitectureRecommendation {
+  title: string;
+  reason: string;
+  evidence: AIReference[];
+  confidenceScore: number;
 }
 
 export interface AIAction {
@@ -93,6 +108,7 @@ export interface AIAction {
   estimatedImprovementPct: number;
   confidenceScore: number;          // 0-100
   needsManualReview: boolean;       // true if confidenceScore < 70
+  evidence?: AIReference[];
 }
 
 export interface AICodeFix {
@@ -106,6 +122,7 @@ export interface AICodeFix {
   difficulty: 'trivial' | 'easy' | 'medium' | 'hard';
   estimatedTime: string;           // "30 minutes", "2 hours"
   confidenceScore: number;         // 0-100
+  evidence?: AIReference[];
 }
 
 // ─── Provider Interface ────────────────────────────────────────────────────────

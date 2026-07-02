@@ -22,6 +22,19 @@ import { DetectedIssue } from '../../scanner/zip-analyzer.service';
 
 // ─── Zod Validation Schemas ────────────────────────────────────────────────────
 
+const AIReferenceSchema = z.object({
+  scanner: z.string(),
+  file: z.string().nullable().optional(),
+  line: z.number().nullable().optional(),
+});
+
+const ArchitectureRecommendationSchema = z.object({
+  title: z.string(),
+  reason: z.string(),
+  evidence: z.array(AIReferenceSchema),
+  confidenceScore: z.number().min(0).max(100).default(80),
+});
+
 const AIActionSchema = z.object({
   priority: z.number().int().min(1).max(20),
   title: z.string().min(1),
@@ -31,19 +44,21 @@ const AIActionSchema = z.object({
   estimatedImprovementPct: z.number().min(0).max(100),
   confidenceScore: z.number().min(0).max(100).default(75),
   needsManualReview: z.boolean().default(false),
+  evidence: z.array(AIReferenceSchema).optional(),
 });
 
 const AICodeFixSchema = z.object({
   issueTitle: z.string().min(1),
   rootCause: z.string().optional().default(''),
-  filePath: z.string().optional(),
+  filePath: z.string().nullable().optional(),
   before: z.string(),
-  after: z.string(),
+  after: z.string().nullable().optional(),
   explanation: z.string(),
   riskLevel: z.enum(['safe', 'low', 'medium', 'high']).default('low'),
   difficulty: z.enum(['trivial', 'easy', 'medium', 'hard']).default('easy'),
   estimatedTime: z.string().default('30 minutes'),
   confidenceScore: z.number().min(0).max(100).default(80),
+  evidence: z.array(AIReferenceSchema).optional(),
 });
 
 const AIReportSchema = z.object({
@@ -54,7 +69,7 @@ const AIReportSchema = z.object({
   priorityActions: z.array(AIActionSchema).min(1).max(10),
   codeFixes: z.array(AICodeFixSchema).max(10),
   estimatedTotalImprovement: z.number().min(0).max(80),
-  architectureRecommendations: z.array(z.string()),
+  architectureRecommendations: z.array(ArchitectureRecommendationSchema),
 });
 
 // ─── Gemini Provider ───────────────────────────────────────────────────────────
@@ -218,9 +233,18 @@ Write a brief, actionable trend summary. Be specific about what changed.`;
       codeFixes: [],
       estimatedTotalImprovement: Math.min(40, criticalIssues.length * 8 + highIssues.length * 4),
       architectureRecommendations: [
-        `Resolve ${criticalIssues.length} critical issues immediately`,
-        `Address ${highIssues.length} high-severity issues in the next sprint`,
-        `Consider adding tests, Docker, and CI/CD for bonus score points`,
+        {
+          title: "Resolve Critical Issues",
+          reason: `Resolve ${criticalIssues.length} critical issues immediately`,
+          evidence: [],
+          confidenceScore: 100
+        },
+        {
+          title: "Address High Issues",
+          reason: `Address ${highIssues.length} high-severity issues in the next sprint`,
+          evidence: [],
+          confidenceScore: 90
+        }
       ],
     };
   }

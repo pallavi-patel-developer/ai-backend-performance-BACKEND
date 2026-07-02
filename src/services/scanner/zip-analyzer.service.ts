@@ -2,10 +2,10 @@ import AdmZip from 'adm-zip';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { scanDependencies, DependencyScanResult } from './dependency-scanner.service';
+import { analyzeDirectoryWithAST } from './ast-scanner.service';
 import { scanProjectStructure, StructureScanResult } from './structure-scanner.service';
-import { analyzeDirectoryWithAST, ASTScanResult } from './ast-scanner.service';
-import { scanDatabase, DatabaseScanResult } from './database-scanner.service';
+import { scanDependencies, DependencyScanResult } from './dependency-scanner.service';
+import { scanDatabase } from './database-scanner.service';
 
 export interface DetectedIssue {
   title: string;
@@ -24,14 +24,11 @@ export interface CodeAnalysisResult {
   totalLines: number;
   issues: DetectedIssue[];
   complexityScore: number;
-  // Enhanced scanner results
-  dependencyScan?: DependencyScanResult;
+  /** Populated by structure-scanner — real filesystem walk results */
   structureScan?: StructureScanResult;
-  astScan?: ASTScanResult;
-  databaseScan?: DatabaseScanResult;
+  /** Populated by dependency-scanner — real package.json analysis */
+  dependencyScan?: DependencyScanResult;
 }
-
-export type { DependencyScanResult, StructureScanResult, ASTScanResult, DatabaseScanResult };
 
 // ─── Anti-pattern detection rules ─────────────────────────────────────────
 const PATTERNS = [
@@ -148,106 +145,13 @@ const PATTERNS = [
     severity: 'high' as const,
     improvement: 10,
   },
-
-  // ── EXPANDED SECURITY PATTERNS ──────────────────────────────────────────
-  {
-    regex: /jwt\.sign\s*\(.*,\s*['"](?:secret|password|1234|test|dev|jwt|key|mysecret|changeme|abc123)['"]\s*[,)]/i,
-    title: 'Weak or Hardcoded JWT Secret',
-    description: 'JWT is signed with a weak or hardcoded secret string. Attackers can forge tokens and gain unauthorized access to any account.',
-    category: 'security' as const,
-    severity: 'critical' as const,
-    improvement: 0,
-  },
-  {
-    regex: /jwt\.sign\s*\([^)]*\)(?!.*expiresIn)/,
-    title: 'JWT Token Without Expiry',
-    description: 'jwt.sign() called without expiresIn option. Tokens never expire, making stolen tokens permanently valid.',
-    category: 'security' as const,
-    severity: 'high' as const,
-    improvement: 0,
-  },
-  {
-    regex: /require\s*\(\s*'child_process'\s*\)|import.*child_process/,
-    title: 'child_process Module Usage',
-    description: 'Direct use of child_process (exec, spawn, execSync) can lead to command injection vulnerabilities if any input is user-controlled.',
-    category: 'security' as const,
-    severity: 'high' as const,
-    improvement: 0,
-  },
-  {
-    regex: /exec\s*\(`[^`]*\$\{(?:req\.|request\.)/,
-    title: 'Command Injection Risk',
-    description: 'User-controlled input (req.body/req.query) interpolated into exec() or shell command. Critical command injection vulnerability.',
-    category: 'security' as const,
-    severity: 'critical' as const,
-    improvement: 0,
-  },
-  {
-    regex: /`[^`]*SELECT[^`]*\$\{|`[^`]*INSERT[^`]*\$\{|`[^`]*UPDATE[^`]*\$\{|`[^`]*DELETE[^`]*\$\{/i,
-    title: 'SQL Injection Risk (Template Literal in Query)',
-    description: 'User input may be directly interpolated into an SQL query using template literals. This is a critical SQL injection vulnerability.',
-    category: 'security' as const,
-    severity: 'critical' as const,
-    improvement: 0,
-  },
-  {
-    regex: /res\.json\s*\(\s*process\.env/,
-    title: 'Environment Variable Leaked in Response',
-    description: 'process.env is being sent directly in a JSON response. This may expose API keys, database credentials, or other secrets to clients.',
-    category: 'security' as const,
-    severity: 'critical' as const,
-    improvement: 0,
-  },
-  {
-    regex: /router\.(get|post|put|patch|delete)\s*\([^,]+,\s*(?!.*auth|.*middleware|.*guard|.*verify).*async/,
-    title: 'Potentially Unprotected Route',
-    description: 'Route handler detected without an obvious authentication middleware. Ensure all sensitive endpoints require authentication.',
-    category: 'security' as const,
-    severity: 'medium' as const,
-    improvement: 0,
-  },
-  {
-    regex: /mongoose\.set\s*\(\s*['"]debug['"]/,
-    title: 'Mongoose Debug Mode Enabled',
-    description: 'mongoose.set("debug", true) logs all queries including sensitive data to console. Should be disabled in production.',
-    category: 'security' as const,
-    severity: 'medium' as const,
-    improvement: 0,
-  },
-
-  // ── ADDITIONAL PERFORMANCE PATTERNS ────────────────────────────────────
-  {
-    regex: /await\s+(?:Promise\.all|Promise\.allSettled)\s*\(\s*\w+\.map/,
-    title: 'Good: Parallel Async Operations Detected',
-    description: 'Promise.all with .map() is correctly used for parallel operations. No issue here.',
-    category: 'code_quality' as const,
-    severity: 'info' as const,
-    improvement: 0,
-  },
-  {
-    regex: /for\s*\(.*\)\s*\{[^}]*await\s+/,
-    title: 'Sequential Await Inside Loop (Performance Issue)',
-    description: 'await is used inside a for loop, causing operations to run sequentially. Use Promise.all() with .map() to run them in parallel.',
-    category: 'cpu' as const,
-    severity: 'high' as const,
-    improvement: 40,
-  },
-  {
-    regex: /\.sort\s*\(\s*\)\.(?:reverse|filter|map)/,
-    title: 'Chained Array Operations Without Early Filter',
-    description: 'Filtering after sorting wastes CPU cycles. Always filter first to reduce the dataset, then sort the smaller result.',
-    category: 'cpu' as const,
-    severity: 'low' as const,
-    improvement: 5,
-  },
 ];
 
 const SUPPORTED_EXTENSIONS = ['.ts', '.js', '.mjs', '.cjs'];
 const BACKEND_DIRS = ['src', 'lib', 'controllers', 'routes', 'services', 'models', 'middleware', 'api', 'utils'];
 
 /**
- * ZIP Analyzer — extracts and statically analyzes a backend ZIP file.
- * Now integrates: Static Code Scanner + Dependency Scanner + Structure Scanner.
+ * ZIP Analyzer — extracts and statically analyzes a backend ZIP file
  */
 export async function analyzeZip(
   zipFilePath: string,
@@ -307,12 +211,16 @@ export async function analyzeZip(
       // Check each line against patterns
       for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
         const line = lines[lineIdx];
-        const context = lines.slice(Math.max(0, lineIdx - 2), lineIdx + 5).join('\n');
+        // N+1 and similar patterns need a larger context window (30 lines)
+        // to catch db calls deep inside loop bodies, not just immediately after the loop declaration
+        const narrowContext = lines.slice(Math.max(0, lineIdx - 2), lineIdx + 5).join('\n');
+        const wideContext = lines.slice(lineIdx, Math.min(lines.length, lineIdx + 30)).join('\n');
 
         for (const pattern of PATTERNS) {
           if (pattern.regex.test(line)) {
-            // Check if followedBy pattern exists in context
-            if (pattern.followedBy && !pattern.followedBy.test(context)) continue;
+            // For patterns with followedBy: use wide (30-line) context window
+            // so we don't miss db calls that appear deep inside a loop body
+            if (pattern.followedBy && !pattern.followedBy.test(wideContext)) continue;
 
             issues.push({
               title: pattern.title,
@@ -321,7 +229,7 @@ export async function analyzeZip(
               severity: pattern.severity,
               filePath: relPath,
               lineNumber: lineIdx + 1,
-              codeSnippet: line.trim().substring(0, 200),
+              codeSnippet: narrowContext.trim().substring(0, 200),
               estimatedImprovementPct: pattern.improvement,
             });
             break; // Don't report same pattern multiple times on same line
@@ -331,101 +239,93 @@ export async function analyzeZip(
     } catch { /* skip unreadable files */ }
   }
 
-  emit('scanning_dependencies', 70);
+  emit('running_ast_scanner', 65);
 
-  // ── Run Dependency Scanner ───────────────────────────────────────────────
-  let dependencyScan: DependencyScanResult | undefined;
-  try {
-    dependencyScan = scanDependencies(tmpDir);
-    // Merge dependency issues into the main issues list
-    if (dependencyScan.issues.length > 0) {
-      for (const depIssue of dependencyScan.issues) {
-        issues.push({
-          title: depIssue.title,
-          description: depIssue.description,
-          category: 'architecture', // map dependency issues to architecture category
-          severity: depIssue.severity === 'info' ? 'info' : depIssue.severity,
-          filePath: 'package.json',
-          estimatedImprovementPct: depIssue.estimatedImprovementPct,
-        });
-      }
+  // ── Run AST scanner (TypeScript Compiler API) on extracted files ──────────
+  const astResult = analyzeDirectoryWithAST(tmpDir);
+  // Merge AST issues into main issues list (deduplicated by title+file+line)
+  const existingKeys = new Set(issues.map(i => `${i.title}|${i.filePath}|${i.lineNumber}`));
+  for (const astIssue of astResult.issues) {
+    const key = `${astIssue.title}|${astIssue.filePath}|${astIssue.lineNumber}`;
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key);
+      issues.push({
+        title: astIssue.title,
+        description: astIssue.description,
+        category: astIssue.category, // all AST categories map directly to DetectedIssue categories
+        severity: astIssue.severity,
+        filePath: astIssue.filePath,
+        lineNumber: astIssue.lineNumber,
+        codeSnippet: astIssue.codeSnippet,
+        estimatedImprovementPct: astIssue.estimatedImprovementPct,
+      });
     }
-  } catch (err: any) {
-    console.warn('[ZIP Analyzer] Dependency scan failed:', err.message);
   }
 
-  emit('scanning_structure', 82);
+  emit('running_db_scanner', 72);
 
-  // ── Run Structure Scanner ────────────────────────────────────────────────
-  let structureScan: StructureScanResult | undefined;
-  try {
-    structureScan = scanProjectStructure(tmpDir);
-    // Merge architecture issues into the main issues list
-    if (structureScan.architectureIssues.length > 0) {
-      for (const archIssue of structureScan.architectureIssues) {
+  // ── Run Database scanner ──────────────────────────────────────────────────
+  const dbResult = scanDatabase(tmpDir);
+  for (const dbIssue of dbResult.issues) {
+    const key = `${dbIssue.title}|${dbIssue.filePath}|${dbIssue.lineNumber}`;
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key);
+      issues.push({
+        title: dbIssue.title,
+        description: dbIssue.description,
+        category: 'database',
+        severity: dbIssue.severity,
+        filePath: dbIssue.filePath,
+        lineNumber: dbIssue.lineNumber,
+        codeSnippet: dbIssue.codeSnippet,
+        estimatedImprovementPct: dbIssue.estimatedImprovementPct,
+      });
+    }
+  }
+
+  emit('scanning_structure', 80);
+
+  // ── Run Structure scanner ─────────────────────────────────────────────────
+  const structureScan = scanProjectStructure(tmpDir);
+
+  // Convert high-severity structure issues to DetectedIssue format
+  for (const si of structureScan.architectureIssues) {
+    if (si.severity === 'high' || si.severity === 'medium') {
+      const key = `${si.title}|structure|0`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
         issues.push({
-          title: archIssue.title,
-          description: archIssue.description,
+          title: si.title,
+          description: `${si.description} Recommendation: ${si.recommendation}`,
           category: 'architecture',
-          severity: archIssue.severity === 'info' ? 'info' : archIssue.severity,
-          filePath: 'project structure',
-          estimatedImprovementPct: 0,
+          severity: si.severity === 'high' ? 'high' : 'medium',
+          filePath: 'project-structure',
+          estimatedImprovementPct: 5,
         });
       }
     }
-  } catch (err: any) {
-    console.warn('[ZIP Analyzer] Structure scan failed:', err.message);
   }
 
-  emit('scanning_ast', 88);
+  emit('scanning_dependencies', 88);
 
-  // ── Run AST Scanner ──────────────────────────────────────────────────────
-  let astScan: ASTScanResult | undefined;
-  try {
-    astScan = analyzeDirectoryWithAST(tmpDir);
-    if (astScan.issues.length > 0) {
-      for (const astIssue of astScan.issues) {
-        issues.push({
-          title: astIssue.title,
-          description: astIssue.description,
-          category: astIssue.category,
-          severity: astIssue.severity === 'info' ? 'info' : astIssue.severity,
-          filePath: astIssue.filePath,
-          lineNumber: astIssue.lineNumber,
-          codeSnippet: astIssue.codeSnippet,
-          estimatedImprovementPct: astIssue.estimatedImprovementPct,
-        });
-      }
+  // ── Run Dependency scanner ────────────────────────────────────────────────
+  const dependencyScan = scanDependencies(tmpDir);
+  for (const depIssue of dependencyScan.issues) {
+    const key = `${depIssue.title}|${depIssue.packageName}|0`;
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key);
+      issues.push({
+        title: depIssue.title,
+        description: `${depIssue.description} Action: ${depIssue.recommendedAction}`,
+        category: 'security',
+        severity: depIssue.severity === 'critical' ? 'critical' : depIssue.severity === 'high' ? 'high' : 'medium',
+        filePath: 'package.json',
+        estimatedImprovementPct: depIssue.estimatedImprovementPct,
+      });
     }
-  } catch (err: any) {
-    console.warn('[ZIP Analyzer] AST scan failed:', err.message);
   }
 
-  emit('scanning_database', 95);
-
-  // ── Run Database Scanner ─────────────────────────────────────────────────
-  let databaseScan: DatabaseScanResult | undefined;
-  try {
-    databaseScan = scanDatabase(tmpDir);
-    if (databaseScan.issues.length > 0) {
-      for (const dbIssue of databaseScan.issues) {
-        issues.push({
-          title: dbIssue.title,
-          description: dbIssue.description,
-          category: dbIssue.category,
-          severity: dbIssue.severity === 'info' ? 'info' : dbIssue.severity,
-          filePath: dbIssue.filePath,
-          lineNumber: dbIssue.lineNumber,
-          codeSnippet: dbIssue.codeSnippet,
-          estimatedImprovementPct: dbIssue.estimatedImprovementPct,
-        });
-      }
-    }
-  } catch (err: any) {
-    console.warn('[ZIP Analyzer] Database scan failed:', err.message);
-  }
-
-  // ── Calculate complexity score (0-100, higher = worse) ──────────────────
+  // ── Calculate complexity score (0-100, higher = worse) ────────────────────
   const criticalCount = issues.filter(i => i.severity === 'critical').length;
   const highCount = issues.filter(i => i.severity === 'high').length;
   const complexityScore = Math.min(100, criticalCount * 20 + highCount * 10 + issues.length * 2);
@@ -435,7 +335,7 @@ export async function analyzeZip(
   // Cleanup temp dir
   try { fs.rmSync(tmpDir, { recursive: true }); } catch { /* ignore */ }
 
-  return { detectedStack, filesAnalyzed, totalLines, issues, complexityScore, dependencyScan, structureScan, astScan, databaseScan };
+  return { detectedStack, filesAnalyzed, totalLines, issues, complexityScore, structureScan, dependencyScan };
 }
 
 function collectFiles(dir: string): string[] {

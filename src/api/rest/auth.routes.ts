@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
+import { supabaseAdmin } from '../../config/supabase';
 import { authMiddleware, AuthenticatedRequest } from '../../middleware/auth.middleware';
-import { supabaseAdmin, DEMO_MODE } from '../../config/supabase';
 
 export const authRouter = Router();
 
@@ -10,17 +10,6 @@ export const authRouter = Router();
  */
 authRouter.post('/sync-user', authMiddleware as any, async (req: AuthenticatedRequest, res: Response) => {
   const user = req.user!;
-
-  if (DEMO_MODE) {
-    res.json({
-      id: user.id,
-      email: user.email,
-      plan: 'pro',
-      scans_used: 3,
-      scans_limit: -1,
-    });
-    return;
-  }
 
   const { data, error } = await supabaseAdmin
     .from('users')
@@ -47,18 +36,6 @@ authRouter.post('/sync-user', authMiddleware as any, async (req: AuthenticatedRe
  * Get current user profile with usage stats
  */
 authRouter.get('/me', authMiddleware as any, async (req: AuthenticatedRequest, res: Response) => {
-  if (DEMO_MODE) {
-    res.json({
-      id: req.user!.id,
-      email: req.user!.email,
-      plan: 'pro',
-      scans_used: 3,
-      scans_limit: -1,
-      created_at: new Date().toISOString(),
-    });
-    return;
-  }
-
   const { data, error } = await supabaseAdmin
     .from('users')
     .select('*')

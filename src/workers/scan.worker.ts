@@ -85,18 +85,72 @@ async function processUrlScan(job: Job<UrlScanJobData>) {
 
     const urlIssues: any[] = [];
     if (!metrics.isReachable) {
-      urlIssues.push({ title: 'Backend Service Unreachable', description: `The service at ${url} is currently not responding.`, category: 'architecture', severity: 'critical', estimated_improvement_pct: 80 });
+      urlIssues.push({ title: 'Backend Service Unreachable', description: `The service at ${url} is currently not responding. All health checks failed.`, category: 'architecture', severity: 'critical', estimated_improvement_pct: 80 });
     } else {
       const s = metrics.security;
-      if (!s.hasHttps) urlIssues.push({ title: 'Missing HTTPS Encryption', description: 'Using HTTP instead of HTTPS.', category: 'security', severity: 'critical', estimated_improvement_pct: 10 });
-      if (!s.hasCSP) urlIssues.push({ title: 'Missing Content Security Policy (CSP)', description: 'CSP header missing.', category: 'security', severity: 'high', estimated_improvement_pct: 5 });
-      if (!s.hasHSTS) urlIssues.push({ title: 'Missing HSTS Protection', description: 'HSTS header missing.', category: 'security', severity: 'medium', estimated_improvement_pct: 5 });
-      if (s.hasCORSWildcard) urlIssues.push({ title: 'Wildcard CORS Configuration', description: 'Access-Control-Allow-Origin: * allows any origin.', category: 'security', severity: 'medium', estimated_improvement_pct: 5 });
-      if (!s.hasRateLimit) urlIssues.push({ title: 'Missing API Rate Limiting', description: 'No rate limiting detected.', category: 'security', severity: 'high', estimated_improvement_pct: 10 });
-      if (s.serverInfoLeaked) urlIssues.push({ title: 'Server Info Leakage', description: 'Server/X-Powered-By headers expose stack details.', category: 'security', severity: 'medium', estimated_improvement_pct: 2 });
+      // Security header issues — all derived from real HTTP response headers
+      if (!s.hasHttps) urlIssues.push({
+        title: 'Missing HTTPS Encryption',
+        description: `The endpoint ${url} is served over HTTP (not HTTPS). All traffic including credentials and tokens is transmitted in plaintext and vulnerable to MITM attacks.`,
+        category: 'security', severity: 'critical', estimated_improvement_pct: 10,
+      });
+      if (!s.hasCSP) urlIssues.push({
+        title: 'Missing Content Security Policy (CSP)',
+        description: `No Content-Security-Policy header was found in the response from ${url}. CSP prevents XSS attacks by restricting which resources browsers can load.`,
+        category: 'security', severity: 'high', estimated_improvement_pct: 5,
+      });
+      if (!s.hasHSTS) urlIssues.push({
+        title: 'Missing HSTS Protection',
+        description: `No Strict-Transport-Security header detected at ${url}. Without HSTS, browsers may still connect via HTTP on first visit, exposing the initial request.`,
+        category: 'security', severity: 'medium', estimated_improvement_pct: 5,
+      });
+      if (s.hasCORSWildcard) urlIssues.push({
+        title: 'Wildcard CORS Configuration',
+        description: `Access-Control-Allow-Origin: * detected on ${url}. This permits any origin to make cross-origin requests to your API, enabling CSRF and data theft.`,
+        category: 'security', severity: 'medium', estimated_improvement_pct: 5,
+      });
+      if (!s.hasRateLimit) urlIssues.push({
+        title: 'Missing API Rate Limiting',
+        description: `No rate-limit headers (X-RateLimit-Limit, RateLimit-Limit) detected on responses from ${url}. The API has no measurable protection against brute-force or DoS attacks.`,
+        category: 'security', severity: 'high', estimated_improvement_pct: 10,
+      });
+      if ((s as any).serverInfoLeaked) urlIssues.push({
+        title: 'Server Technology Fingerprinting',
+        description: `Server or X-Powered-By headers on ${url} expose your technology stack to attackers, making targeted exploits easier.`,
+        category: 'security', severity: 'medium', estimated_improvement_pct: 2,
+      });
+
+      // Latency issues — derived from actual measured response times
+      const slowEndpoints = metrics.latencies.filter((l: any) => l.avg > 800);
+      for (const ep of slowEndpoints.slice(0, 5)) {
+        urlIssues.push({
+          title: `Slow Endpoint Response: ${ep.endpoint.replace(url, '')}`,
+          description: `Measured response times for ${ep.endpoint}: avg ${ep.avg}ms, p95 ${ep.p95}ms, p99 ${ep.p99}ms. HTTP ${ep.statusCode}. Average exceeds the 800ms threshold — users experience perceptible delay.`,
+          category: 'api',
+          severity: ep.avg > 2000 ? 'critical' : ep.avg > 1500 ? 'high' : 'medium',
+          estimated_improvement_pct: 30,
+        });
+      }
+
+      // Availability issues — based on actual HTTP status codes
+      const failingEndpoints = metrics.latencies.filter((l: any) => l.statusCode >= 500 || l.error);
+      for (const ep of failingEndpoints.slice(0, 3)) {
+        urlIssues.push({
+          title: `Endpoint Returning Server Error: ${ep.endpoint.replace(url, '')}`,
+          description: `${ep.endpoint} returned HTTP ${ep.statusCode}${ep.error ? ` with error: ${ep.error}` : ''}. Server errors indicate runtime exceptions or configuration problems.`,
+          category: 'api',
+          severity: 'critical',
+          estimated_improvement_pct: 50,
+        });
+      }
     }
 
-    if (urlIssues.length > 0) await dbInsertIssues(scanId, urlIssues);
+    if (urlIssues.length > 0) {
+      await dbInsertIssues(scanId, urlIssues.map(i => ({
+        ...i,
+        ai_fix: aiReport.codeFixes?.find((f: any) => f.issueTitle === i.title)?.after || null,
+      })));
+    }
 
     if (previousScan) {
       await generateScanTrend({
@@ -149,7 +203,9 @@ async function processZipScan(job: Job<ZipScanJobData>) {
       job.updateProgress(Math.min(pct, 80)).catch(() => {});
     });
 
-    const previousScan = await findPreviousScan(userId, 'zip', 'zip-upload', scanId);
+    const { data: currentScan } = await supabaseAdmin.from('scans').select('source_value').eq('id', scanId).single();
+    const sourceValue = currentScan?.source_value || 'zip-upload';
+    const previousScan = await findPreviousScan(userId, 'zip', sourceValue, scanId);
 
     emitProgress(scanId, 'generating_ai_report', 85);
     await job.updateProgress(85);
@@ -165,7 +221,7 @@ async function processZipScan(job: Job<ZipScanJobData>) {
         file_path: issue.filePath,
         line_number: issue.lineNumber,
         code_snippet: issue.codeSnippet,
-        ai_fix: '',
+        ai_fix: aiReport.codeFixes?.find((f: any) => f.issueTitle === issue.title)?.after || null,
         estimated_improvement_pct: issue.estimatedImprovementPct,
       })));
     }
@@ -238,6 +294,7 @@ async function processGithubScan(job: Job<GithubScanJobData>) {
         file_path: issue.filePath,
         line_number: issue.lineNumber,
         code_snippet: issue.codeSnippet,
+        ai_fix: aiReport.codeFixes?.find((f: any) => f.issueTitle === issue.title)?.after || null,
         estimated_improvement_pct: issue.estimatedImprovementPct,
       })));
     }

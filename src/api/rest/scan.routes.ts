@@ -4,142 +4,13 @@ import path from 'path';
 import fs from 'fs';
 import { authMiddleware, AuthenticatedRequest } from '../../middleware/auth.middleware';
 import { scanUrl } from '../../services/scanner/url-scanner.service';
-import { analyzeZip } from '../../services/scanner/zip-analyzer.service';
+import { analyzeZip, DetectedIssue } from '../../services/scanner/zip-analyzer.service';
 import { fetchAndAnalyzeGithubRepo } from '../../services/scanner/github-fetcher.service';
 import { generateAIReport } from '../../services/ai/ai-engine.service';
-import { supabaseAdmin, DEMO_MODE } from '../../config/supabase';
-import { addScanJob } from '../../config/queue';
-import { workerSseEmitters, workerDemoScans, workerDemoReports, workerDemoIssues } from '../../workers/scan.worker';
+import { calculatePerformanceScore } from '../../services/scoring/performance-score.service';
+import { supabaseAdmin } from '../../config/supabase';
 
 export const scanRouter = Router();
-
-// ── In-memory store for demo mode ────────────────────────────────────────────
-// These stores are managed by the worker and shared via exports.
-// scan.routes.ts only uses them for reads (GET endpoints).
-interface ScanRecord {
-  id: string;
-  user_id: string;
-  source_type: string;
-  source_value: string;
-  status: 'running' | 'completed' | 'failed';
-  overall_score?: number;
-  estimated_improvement?: number;
-  avg_latency_ms?: number;
-  issues_count?: number;
-  critical_count?: number;
-  raw_metrics?: any;
-  completed_at?: string;
-  created_at: string;
-  ai_reports?: any[];
-  issues?: any[];
-}
-
-// Use worker's shared demo stores
-const demoScans = workerDemoScans;
-const demoReports = workerDemoReports;
-const demoIssues = workerDemoIssues;
-
-function makeScanId(): string {
-  return `demo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-async function dbInsertScan(userId: string, sourceType: string, sourceValue: string, projectId?: string): Promise<{ id: string } | null> {
-  if (DEMO_MODE) {
-    const id = makeScanId();
-    const record: ScanRecord = {
-      id,
-      user_id: userId,
-      source_type: sourceType,
-      source_value: sourceValue,
-      status: 'running',
-      created_at: new Date().toISOString(),
-      ...(projectId && { project_id: projectId }),
-    };
-    demoScans.set(id, record);
-    return { id };
-  }
-
-  const { data, error } = await supabaseAdmin
-    .from('scans')
-    .insert({
-      user_id: userId,
-      source_type: sourceType,
-      source_value: sourceValue,
-      status: 'running',
-      ...(projectId && { project_id: projectId }),
-    })
-    .select()
-    .single();
-
-  if (error || !data) return null;
-  return data;
-}
-
-async function dbUpdateScan(scanId: string, updates: Record<string, any>): Promise<void> {
-  if (DEMO_MODE) {
-    const existing = demoScans.get(scanId);
-    if (existing) demoScans.set(scanId, { ...existing, ...updates } as ScanRecord);
-    return;
-  }
-  await supabaseAdmin.from('scans').update(updates as any).eq('id', scanId);
-}
-
-async function dbInsertReport(scanId: string, report: any): Promise<void> {
-  if (DEMO_MODE) {
-    demoReports.set(scanId, report);
-    return;
-  }
-  await supabaseAdmin.from('ai_reports').insert({ scan_id: scanId, ...report });
-}
-
-async function dbInsertIssues(scanId: string, issues: any[]): Promise<void> {
-  if (DEMO_MODE) {
-    demoIssues.set(scanId, issues);
-    return;
-  }
-  await supabaseAdmin.from('issues').insert(issues.map(i => ({ scan_id: scanId, ...i })));
-}
-
-async function dbGetScan(scanId: string, userId: string): Promise<ScanRecord | null> {
-  if (DEMO_MODE) {
-    const scan = demoScans.get(scanId);
-    if (!scan || scan.user_id !== userId) return null;
-    return {
-      ...scan,
-      ai_reports: demoReports.has(scanId) ? [demoReports.get(scanId)] : [],
-      issues: demoIssues.get(scanId) || [],
-    };
-  }
-
-  const { data, error } = await supabaseAdmin
-    .from('scans')
-    .select('*, issues(*), ai_reports(*)')
-    .eq('id', scanId)
-    .eq('user_id', userId)
-    .single();
-
-  if (error || !data) return null;
-  return data;
-}
-
-async function dbGetScans(userId: string): Promise<ScanRecord[]> {
-  if (DEMO_MODE) {
-    return Array.from(demoScans.values())
-      .filter(s => s.user_id === userId)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))
-      .slice(0, 20);
-  }
-
-  const { data, error } = await supabaseAdmin
-    .from('scans')
-    .select('*')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: false })
-    .limit(20);
-
-  if (error) return [];
-  return data || [];
-}
 
 // ── Multer configuration for ZIP uploads ──────────────────────────────────
 const upload = multer({
@@ -168,21 +39,28 @@ scanRouter.post('/url', authMiddleware as any, async (req: AuthenticatedRequest,
     return;
   }
 
-  const scan = await dbInsertScan(req.user!.id, 'url', url, projectId);
-  if (!scan) {
+  // Create scan record in DB
+  const { data: scan, error } = await supabaseAdmin
+    .from('scans')
+    .insert({
+      user_id: req.user!.id,
+      project_id: projectId || null,
+      source_type: 'url',
+      source_value: url,
+      status: 'running',
+    })
+    .select()
+    .single();
+
+  if (error) {
     res.status(500).json({ error: 'Failed to create scan record' });
     return;
   }
 
   res.json({ scanId: scan.id, message: 'Scan started. Connect to SSE stream for real-time progress.' });
 
-  // Dispatch to BullMQ queue (falls back to direct execution if Redis unavailable)
-  try {
-    await addScanJob({ type: 'url-scan', scanId: scan.id, userId: req.user!.id, url });
-  } catch (queueErr: any) {
-    console.warn('[Scan] Queue unavailable, running inline:', queueErr.message);
-    runUrlScanInline(scan.id, url, req.user!.id).catch(console.error);
-  }
+  // Run scan in background
+  runUrlScan(scan.id, url, req.user!.id).catch(console.error);
 });
 
 /**
@@ -196,20 +74,27 @@ scanRouter.post('/upload', authMiddleware as any, upload.single('file'), async (
   }
 
   const projectId = req.body.projectId;
-  const scan = await dbInsertScan(req.user!.id, 'zip', req.file.originalname, projectId);
-  if (!scan) {
+
+  const { data: scan, error } = await supabaseAdmin
+    .from('scans')
+    .insert({
+      user_id: req.user!.id,
+      project_id: projectId || null,
+      source_type: 'zip',
+      source_value: req.file.originalname,
+      status: 'running',
+    })
+    .select()
+    .single();
+
+  if (error) {
     res.status(500).json({ error: 'Failed to create scan record' });
     return;
   }
 
   res.json({ scanId: scan.id, message: 'File uploaded. Analysis in progress.' });
 
-  try {
-    await addScanJob({ type: 'zip-scan', scanId: scan.id, userId: req.user!.id, filePath: req.file.path });
-  } catch (queueErr: any) {
-    console.warn('[Scan] Queue unavailable, running inline:', queueErr.message);
-    runZipScanInline(scan.id, req.file.path, req.user!.id).catch(console.error);
-  }
+  runZipScan(scan.id, req.file.path, req.user!.id).catch(console.error);
 });
 
 /**
@@ -224,26 +109,31 @@ scanRouter.post('/github', authMiddleware as any, async (req: AuthenticatedReque
     return;
   }
 
-  const scan = await dbInsertScan(req.user!.id, 'github', repoUrl, projectId);
-  if (!scan) {
+  const { data: scan, error } = await supabaseAdmin
+    .from('scans')
+    .insert({
+      user_id: req.user!.id,
+      project_id: projectId || null,
+      source_type: 'github',
+      source_value: repoUrl,
+      status: 'running',
+    })
+    .select()
+    .single();
+
+  if (error) {
     res.status(500).json({ error: 'Failed to create scan record' });
     return;
   }
 
   res.json({ scanId: scan.id, message: 'Repository cloning started.' });
 
-  try {
-    await addScanJob({ type: 'github-scan', scanId: scan.id, userId: req.user!.id, repoUrl, githubToken });
-  } catch (queueErr: any) {
-    console.warn('[Scan] Queue unavailable, running inline:', queueErr.message);
-    runGithubScanInline(scan.id, repoUrl, req.user!.id, githubToken).catch(console.error);
-  }
+  runGithubScan(scan.id, repoUrl, req.user!.id, githubToken).catch(console.error);
 });
 
 /**
  * GET /api/scan/stream/:scanId
  * Server-Sent Events for real-time scan progress
- * Accepts auth token via ?token= query param (EventSource limitation)
  */
 scanRouter.get('/stream/:scanId', authMiddleware as any, (req: AuthenticatedRequest, res: Response) => {
   const scanId = String(req.params.scanId);
@@ -251,27 +141,17 @@ scanRouter.get('/stream/:scanId', authMiddleware as any, (req: AuthenticatedRequ
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
-  res.setHeader('Access-Control-Allow-Origin', '*');
   res.flushHeaders();
 
-  // Register this SSE connection in the shared worker emitter map
-  workerSseEmitters.set(scanId, res);
+  // Store SSE connection
+  scanProgressEmitters.set(scanId, res);
 
   req.on('close', () => {
-    workerSseEmitters.delete(scanId);
+    scanProgressEmitters.delete(scanId);
   });
 
+  // Send initial connected event
   res.write(`data: ${JSON.stringify({ stage: 'connected', pct: 0 })}\n\n`);
-
-  // If scan is already complete in demo mode, send final event immediately
-  if (DEMO_MODE) {
-    const scan = demoScans.get(scanId);
-    if (scan?.status === 'completed') {
-      res.write(`data: ${JSON.stringify({ stage: 'complete', pct: 100 })}\n\n`);
-    } else if (scan?.status === 'failed') {
-      res.write(`data: ${JSON.stringify({ stage: 'failed', pct: -1 })}\n\n`);
-    }
-  }
 });
 
 /**
@@ -279,10 +159,16 @@ scanRouter.get('/stream/:scanId', authMiddleware as any, (req: AuthenticatedRequ
  * Get scan status and results
  */
 scanRouter.get('/:scanId', authMiddleware as any, async (req: AuthenticatedRequest, res: Response) => {
-  const scanId = String(req.params.scanId);
+  const { scanId } = req.params;
 
-  const data = await dbGetScan(scanId, req.user!.id);
-  if (!data) {
+  const { data, error } = await supabaseAdmin
+    .from('scans')
+    .select('*, issues(*), ai_reports(*)')
+    .eq('id', scanId)
+    .eq('user_id', req.user!.id)
+    .single();
+
+  if (error || !data) {
     res.status(404).json({ error: 'Scan not found' });
     return;
   }
@@ -290,180 +176,186 @@ scanRouter.get('/:scanId', authMiddleware as any, async (req: AuthenticatedReque
   res.json(data);
 });
 
+/**
+ * GET /api/scan/project/:projectId
+ * Get all scans for a specific project
+ */
+scanRouter.get('/project/:projectId', authMiddleware as any, async (req: AuthenticatedRequest, res: Response) => {
+  const { projectId } = req.params;
+
+  const { data, error } = await supabaseAdmin
+    .from('scans')
+    .select('*')
+    .eq('project_id', projectId)
+    .eq('user_id', req.user!.id)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    res.status(500).json({ error: 'Failed to fetch project scans' });
+    return;
+  }
+
+  res.json(data);
+});
 
 /**
  * GET /api/scan
  * Get all scans for current user
  */
 scanRouter.get('/', authMiddleware as any, async (req: AuthenticatedRequest, res: Response) => {
-  const scans = await dbGetScans(req.user!.id);
-  res.json(scans);
+  const { data, error } = await supabaseAdmin
+    .from('scans')
+    .select('*')
+    .eq('user_id', req.user!.id)
+    .order('created_at', { ascending: false })
+    .limit(20);
+
+  if (error) {
+    res.status(500).json({ error: 'Failed to fetch scans' });
+    return;
+  }
+
+  res.json(data);
 });
 
-// ─── SSE Progress Map (Legacy — now delegated to workerSseEmitters) ───────────
-// Keeping this for backward compatibility but it's no longer the primary emitter.
-const scanProgressEmitters = workerSseEmitters;
+// ─── SSE Progress Map ─────────────────────────────────────────────────────
+const scanProgressEmitters = new Map<string, Response>();
 
 function emitProgress(scanId: string, stage: string, pct: number) {
-  const emitter = workerSseEmitters.get(scanId);
+  const emitter = scanProgressEmitters.get(scanId);
   if (emitter) {
     emitter.write(`data: ${JSON.stringify({ stage, pct, timestamp: Date.now() })}\n\n`);
   }
 }
 
-// ─── Inline Fallback Runners (used when Redis/BullMQ is unavailable) ──────────
-// These are direct async runners — same logic as the worker but without queuing.
+// ─── Background Scan Runners ──────────────────────────────────────────────
 
-async function runUrlScanInline(scanId: string, url: string, userId: string) {
+async function runUrlScan(scanId: string, url: string, userId: string) {
   try {
     const metrics = await scanUrl(url, (stage, pct) => emitProgress(scanId, stage, pct));
 
-    // Generate AI report
     emitProgress(scanId, 'generating_ai_report', 85);
     const aiReport = await generateAIReport(metrics, metrics.detectedStack, 'url');
 
-    // Generate and insert structured issues for URL scans
-    const urlIssues: any[] = [];
-    if (!metrics.isReachable) {
-      urlIssues.push({
-        title: 'Backend Service Unreachable',
-        description: `The service at ${url} is currently not responding. Please check your deployment logs, host status, and network firewalls.`,
-        category: 'architecture',
-        severity: 'critical',
-        estimated_improvement_pct: 80,
-      });
-    } else {
-      const s = metrics.security;
-      if (!s.hasHttps) {
-        urlIssues.push({
-          title: 'Missing HTTPS Encryption',
-          description: 'The endpoint is using HTTP instead of secure HTTPS. Traffic is unencrypted and vulnerable to MITM attacks.',
-          category: 'security',
-          severity: 'critical',
-          estimated_improvement_pct: 10,
-        });
-      }
-      if (!s.hasCSP) {
-        urlIssues.push({
-          title: 'Missing Content Security Policy (CSP)',
-          description: 'Content-Security-Policy header is missing, exposing users to cross-site scripting (XSS) and data injection vulnerabilities.',
-          category: 'security',
-          severity: 'high',
-          estimated_improvement_pct: 5,
-        });
-      }
-      if (!s.hasHSTS) {
-        urlIssues.push({
-          title: 'Missing HSTS Protection',
-          description: 'HTTP Strict Transport Security (HSTS) header is missing, allowing connection downgrade attacks.',
-          category: 'security',
-          severity: 'medium',
-          estimated_improvement_pct: 5,
-        });
-      }
-      if (s.hasCORSWildcard) {
-        urlIssues.push({
-          title: 'Wildcard CORS Configuration',
-          description: 'Access-Control-Allow-Origin is set to "*", allowing unauthenticated origin domain requests. Limit to allowed domain origins.',
-          category: 'security',
-          severity: 'medium',
-          estimated_improvement_pct: 5,
-        });
-      }
-      if (!s.hasRateLimit) {
-        urlIssues.push({
-          title: 'Missing API Rate Limiting',
-          description: 'No rate limiting headers detected. Implement a rate limiter to protect against denial-of-service and brute force abuse.',
-          category: 'security',
-          severity: 'high',
-          estimated_improvement_pct: 10,
-        });
-      }
+    // ── Deterministic score — NEVER from AI ────────────────────
+    const scoreResult = calculatePerformanceScore({
+      issues: [],
+      security: metrics.security,
+      latencies: metrics.latencies,
+    });
 
-      // Detect slow endpoints from latencies
-      if (metrics.latencies.length > 0) {
-        const slowEndpoints = metrics.latencies.filter(l => l.avg > 800);
-        for (const slow of slowEndpoints) {
-          urlIssues.push({
-            title: `Slow Endpoint Response: ${slow.endpoint}`,
-            description: `The endpoint ${slow.method} ${slow.endpoint} took an average of ${slow.avg}ms to respond, exceeding the recommended 800ms threshold.`,
-            category: 'api',
-            severity: slow.avg > 2000 ? 'high' : 'medium',
-            estimated_improvement_pct: Math.min(50, Math.round((slow.avg - 200) / 20)),
-          });
-        }
-      }
+    const urlIssues: any[] = [];
+    const s = metrics.security;
+    if (!metrics.isReachable) {
+      urlIssues.push({ title: 'Backend Service Unreachable', description: `The service at ${url} is currently not responding.`, category: 'architecture', severity: 'critical', estimated_improvement_pct: 80 });
+    } else {
+      if (!s.hasHttps) urlIssues.push({ title: 'Missing HTTPS Encryption', description: 'Serving over HTTP. All traffic is unencrypted and vulnerable to interception.', category: 'security', severity: 'critical', estimated_improvement_pct: 10 });
+      if (!s.hasCSP) urlIssues.push({ title: 'Missing Content Security Policy (CSP)', description: 'No Content-Security-Policy header detected. This allows XSS attacks.', category: 'security', severity: 'high', estimated_improvement_pct: 5 });
+      if (!s.hasHSTS) urlIssues.push({ title: 'Missing HSTS Protection', description: 'No Strict-Transport-Security header. Browsers may connect over HTTP on first visit.', category: 'security', severity: 'medium', estimated_improvement_pct: 5 });
+      if (s.hasCORSWildcard) urlIssues.push({ title: 'Wildcard CORS Configuration', description: 'Access-Control-Allow-Origin: * permits any website to make cross-origin requests to your API.', category: 'security', severity: 'medium', estimated_improvement_pct: 5 });
+      if (!s.hasRateLimit) urlIssues.push({ title: 'Missing API Rate Limiting', description: 'No X-RateLimit or RateLimit headers detected. The API is vulnerable to brute force and denial-of-service attacks.', category: 'security', severity: 'high', estimated_improvement_pct: 10 });
+    }
+
+    // Enrich latency issues with real measured values
+    const slowEndpoints = metrics.latencies.filter(l => l.avg > 800);
+    for (const ep of slowEndpoints.slice(0, 3)) {
+      urlIssues.push({
+        title: `Slow Endpoint: ${ep.endpoint}`,
+        description: `Measured avg response time ${ep.avg}ms (p95: ${ep.p95}ms, p99: ${ep.p99}ms) — exceeds 800ms threshold. HTTP status: ${ep.statusCode}.`,
+        category: 'api',
+        severity: ep.avg > 2000 ? 'critical' : ep.avg > 1500 ? 'high' : 'medium',
+        estimated_improvement_pct: 30,
+      });
     }
 
     if (urlIssues.length > 0) {
-      await dbInsertIssues(scanId, urlIssues);
+      await supabaseAdmin.from('issues').insert(urlIssues.map(i => ({
+        scan_id: scanId,
+        ...i,
+        ai_fix: aiReport.codeFixes?.find((f: any) => f.issueTitle === i.title)?.after || null,
+      })));
     }
 
-    await dbUpdateScan(scanId, {
+    await supabaseAdmin.from('scans').update({
       status: 'completed',
-      overall_score: aiReport.overallScore,
+      overall_score: scoreResult.score,  // deterministic — never from AI
       issues_count: urlIssues.length,
       critical_count: urlIssues.filter(i => i.severity === 'critical').length,
       estimated_improvement: aiReport.estimatedTotalImprovement,
-      avg_latency_ms: metrics.latencies[0]?.avg || 0,
+      avg_latency_ms: metrics.responseTime || 0,
       raw_metrics: metrics as any,
       completed_at: new Date().toISOString(),
-    });
+    }).eq('id', scanId);
 
-    await dbInsertReport(scanId, {
+    await supabaseAdmin.from('ai_reports').insert({
+      scan_id: scanId,
       executive_summary: aiReport.executiveSummary,
       detailed_analysis: aiReport.detailedAnalysis,
       priority_actions: aiReport.priorityActions as any,
       code_fixes: aiReport.codeFixes as any,
       estimated_total_improvement: aiReport.estimatedTotalImprovement,
+      architecture_recommendations: aiReport.architectureRecommendations as any,
     });
 
     emitProgress(scanId, 'complete', 100);
   } catch (err: any) {
-    await dbUpdateScan(scanId, { status: 'failed' });
+    await supabaseAdmin.from('scans').update({ status: 'failed' }).eq('id', scanId);
     emitProgress(scanId, 'failed', -1);
     console.error('[Scan Error]', err.message);
   }
 }
 
-async function runZipScanInline(scanId: string, filePath: string, userId: string) {
+async function runZipScan(scanId: string, filePath: string, userId: string) {
   try {
     const result = await analyzeZip(filePath, (stage, pct) => emitProgress(scanId, stage, pct));
 
     emitProgress(scanId, 'generating_ai_report', 85);
     const aiReport = await generateAIReport(result, result.detectedStack, 'zip');
 
-    // Save issues
+    // ── Deterministic score — NEVER from AI ────────────────────
+    const scoreResult = calculatePerformanceScore({
+      issues: result.issues as DetectedIssue[],
+      hasTests: result.structureScan?.projectStats.hasTests,
+      hasDocker: result.structureScan?.projectStats.hasDocker,
+      hasCiCd: result.structureScan?.projectStats.hasCiCd,
+    });
+
+    // Save issues to DB
     if (result.issues.length > 0) {
-      await dbInsertIssues(scanId, result.issues.slice(0, 50).map(issue => ({
-        title: issue.title,
-        description: issue.description,
-        category: issue.category,
-        severity: issue.severity,
-        file_path: issue.filePath,
-        line_number: issue.lineNumber,
-        code_snippet: issue.codeSnippet,
-        ai_fix: '',
-        estimated_improvement_pct: issue.estimatedImprovementPct,
-      })));
+      await supabaseAdmin.from('issues').insert(
+        result.issues.slice(0, 50).map(issue => ({
+          scan_id: scanId,
+          title: issue.title,
+          description: issue.description,
+          category: issue.category,
+          severity: issue.severity,
+          file_path: issue.filePath,
+          line_number: issue.lineNumber,
+          code_snippet: issue.codeSnippet,
+          ai_fix: aiReport.codeFixes?.find((f: any) => f.issueTitle === issue.title)?.after || null,
+          estimated_improvement_pct: issue.estimatedImprovementPct,
+        }))
+      );
     }
 
-    await dbUpdateScan(scanId, {
+    await supabaseAdmin.from('scans').update({
       status: 'completed',
-      overall_score: aiReport.overallScore,
+      overall_score: scoreResult.score,  // deterministic — never from AI
       issues_count: result.issues.length,
       critical_count: result.issues.filter(i => i.severity === 'critical').length,
       estimated_improvement: aiReport.estimatedTotalImprovement,
       raw_metrics: result as any,
       completed_at: new Date().toISOString(),
-    });
+    }).eq('id', scanId);
 
-    await dbInsertReport(scanId, {
+    await supabaseAdmin.from('ai_reports').insert({
+      scan_id: scanId,
       executive_summary: aiReport.executiveSummary,
       detailed_analysis: aiReport.detailedAnalysis,
       priority_actions: aiReport.priorityActions as any,
       code_fixes: aiReport.codeFixes as any,
       estimated_total_improvement: aiReport.estimatedTotalImprovement,
+      architecture_recommendations: aiReport.architectureRecommendations as any,
     });
 
     // Cleanup uploaded file
@@ -471,13 +363,13 @@ async function runZipScanInline(scanId: string, filePath: string, userId: string
 
     emitProgress(scanId, 'complete', 100);
   } catch (err: any) {
-    await dbUpdateScan(scanId, { status: 'failed' });
+    await supabaseAdmin.from('scans').update({ status: 'failed' }).eq('id', scanId);
     emitProgress(scanId, 'failed', -1);
     console.error('[Zip Scan Error]', err.message);
   }
 }
 
-async function runGithubScanInline(scanId: string, repoUrl: string, userId: string, githubToken?: string) {
+async function runGithubScan(scanId: string, repoUrl: string, userId: string, githubToken?: string) {
   try {
     const result = await fetchAndAnalyzeGithubRepo(repoUrl, githubToken, (stage, pct) =>
       emitProgress(scanId, stage, pct)
@@ -486,40 +378,54 @@ async function runGithubScanInline(scanId: string, repoUrl: string, userId: stri
     emitProgress(scanId, 'generating_ai_report', 88);
     const aiReport = await generateAIReport(result, result.detectedStack, 'github');
 
+    // ── Deterministic score — NEVER from AI ────────────────────
+    const scoreResult = calculatePerformanceScore({
+      issues: result.issues as DetectedIssue[],
+      hasTests: result.structureScan?.projectStats.hasTests,
+      hasDocker: result.structureScan?.projectStats.hasDocker,
+      hasCiCd: result.structureScan?.projectStats.hasCiCd,
+    });
+
     if (result.issues.length > 0) {
-      await dbInsertIssues(scanId, result.issues.slice(0, 50).map(issue => ({
-        title: issue.title,
-        description: issue.description,
-        category: issue.category,
-        severity: issue.severity,
-        file_path: issue.filePath,
-        line_number: issue.lineNumber,
-        code_snippet: issue.codeSnippet,
-        estimated_improvement_pct: issue.estimatedImprovementPct,
-      })));
+      await supabaseAdmin.from('issues').insert(
+        result.issues.slice(0, 50).map(issue => ({
+          scan_id: scanId,
+          title: issue.title,
+          description: issue.description,
+          category: issue.category,
+          severity: issue.severity,
+          file_path: issue.filePath,
+          line_number: issue.lineNumber,
+          code_snippet: issue.codeSnippet,
+          ai_fix: aiReport.codeFixes?.find((f: any) => f.issueTitle === issue.title)?.after || null,
+          estimated_improvement_pct: issue.estimatedImprovementPct,
+        }))
+      );
     }
 
-    await dbUpdateScan(scanId, {
+    await supabaseAdmin.from('scans').update({
       status: 'completed',
-      overall_score: aiReport.overallScore,
+      overall_score: scoreResult.score,  // deterministic — never from AI
       issues_count: result.issues.length,
       critical_count: result.issues.filter(i => i.severity === 'critical').length,
       estimated_improvement: aiReport.estimatedTotalImprovement,
       raw_metrics: result as any,
       completed_at: new Date().toISOString(),
-    });
+    }).eq('id', scanId);
 
-    await dbInsertReport(scanId, {
+    await supabaseAdmin.from('ai_reports').insert({
+      scan_id: scanId,
       executive_summary: aiReport.executiveSummary,
       detailed_analysis: aiReport.detailedAnalysis,
       priority_actions: aiReport.priorityActions as any,
       code_fixes: aiReport.codeFixes as any,
       estimated_total_improvement: aiReport.estimatedTotalImprovement,
+      architecture_recommendations: aiReport.architectureRecommendations as any,
     });
 
     emitProgress(scanId, 'complete', 100);
   } catch (err: any) {
-    await dbUpdateScan(scanId, { status: 'failed' });
+    await supabaseAdmin.from('scans').update({ status: 'failed' }).eq('id', scanId);
     emitProgress(scanId, 'failed', -1);
     console.error('[GitHub Scan Error]', err.message);
   }

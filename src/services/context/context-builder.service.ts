@@ -39,6 +39,8 @@ export function buildScanContext(input: ContextBuildInput): ScanContext {
   const allIssues = codeAnalysis?.issues || [];
   const criticalIssues = allIssues.filter(i => i.severity === 'critical');
   const highIssues = allIssues.filter(i => i.severity === 'high');
+  const mediumIssues = allIssues.filter(i => i.severity === 'medium');
+  const lowIssues = allIssues.filter(i => i.severity === 'low');
   const totalIssueCount = allIssues.filter(i => i.severity !== 'info').length;
 
   // ── Issues by category ────────────────────────────────────────────────────
@@ -117,6 +119,8 @@ export function buildScanContext(input: ContextBuildInput): ScanContext {
     // Issues
     criticalIssues: criticalIssues.slice(0, 8),
     highIssues: highIssues.slice(0, 5),
+    mediumIssues: mediumIssues.slice(0, 5),
+    lowIssues: lowIssues.slice(0, 5),
     totalIssueCount,
     issuesByCategory,
 
